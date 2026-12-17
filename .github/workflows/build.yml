@@ -5,6 +5,11 @@ on:
   - cron: "0 9 * * 1"  # weekly, Mon 09:00 UTC
   workflow_dispatch:
 
+# a second run (cron + manual) would delete the first one's draft as stale; queue instead
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 jobs:
   # GitHub auto-disables scheduled workflows in public repos after 60 days without
   # repo activity; a fork with no new commits hits that. Re-enabling via the API on
@@ -24,18 +29,23 @@ jobs:
     steps:
     - name: Check for existing release
       id: check
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
+        set -o pipefail
         [ $(id -u) -eq 0 ] || SUDO=sudo
         ${SUDO} /bin/sh -c 'df -Th;free -m;cat /proc/cpuinfo'
 
-        frida_version="$(curl -fs https://api.github.com/repos/frida/frida/releases | jq -r .[].tag_name | sort -nr | head -n1)"
-        frida_version="$(curl -fs https://api.github.com/repos/frida/frida/releases/latest | jq -r .tag_name)"
-        echo "FRIDA_VERSION=${frida_version}" >> "${GITHUB_OUTPUT}"  # gh env?
+        api(){ curl -fsS --retry 5 --retry-all-errors --retry-delay 5 -H "Authorization: token ${GITHUB_TOKEN}" "https://api.github.com/${1}"; }
 
-        release_exists=0
-        set +e
-        curl -fso /dev/null "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${frida_version}"
-        [ "${?}" -ne 0 ] || release_exists=1
+        # an anonymous lookup that failed used to yield an empty version and an untagged draft
+        frida_version="$(api repos/frida/frida/releases/latest | jq -r .tag_name)"
+        case "${frida_version}" in ""|null) echo "::error::could not determine the latest frida version"; exit 1;; esac
+        echo "FRIDA_VERSION=${frida_version}" >> "${GITHUB_OUTPUT}"
+
+        # the token sees drafts too; only a published release means this version is done,
+        # a leftover draft from a failed run gets replaced by the create job
+        release_exists="$(api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | jq --arg v "${frida_version}" '[.[] | select(.tag_name == $v and (.draft | not))] | if length > 0 then 1 else 0 end')"
         echo "RELEASE_EXISTS=${release_exists}" >> "${GITHUB_OUTPUT}"
     outputs:
       FRIDA_VERSION: ${{ steps.check.outputs.FRIDA_VERSION }}
@@ -58,6 +68,15 @@ jobs:
         api_args="${curl_args} -H 'Content-Type: application/json' -d@-"
         upload_args="${curl_args} -H 'Content-Type: application/octet-stream' -o /dev/null --data-binary @-"  # cat | curl --data-binary
 
+        set -o pipefail
+        api(){ _p="${1}"; shift; curl -fsS --retry 5 --retry-all-errors --retry-delay 5 -H "Authorization: token ${GITHUB_TOKEN}" "${@}" "https://api.github.com/${_p}"; }
+
+        # drafts left by failed runs of this version would otherwise pile up, one per run
+        for id in $(api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | jq -r --arg v "${FRIDA_VERSION}" '.[] | select(.draft and .tag_name == $v) | .id'); do
+          echo "Removing stale draft ${id}"
+          api "repos/${GITHUB_REPOSITORY}/releases/${id}" -X DELETE -o /dev/null || echo "::warning::could not remove stale draft ${id}"
+        done
+
         tmpfile="$(mktemp)"  # a bit excessive, but eh
         curl -fs -H "Authorization: token ${GITHUB_TOKEN}" -H "Content-Type: application/json" -d@- "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases" <<EOF >"${tmpfile}"
         {
@@ -68,7 +87,9 @@ jobs:
         }
         EOF
 
-        echo "RELEASE_ID=$(jq -r .id "${tmpfile}")" >> "${GITHUB_OUTPUT}"
+        release_id="$(jq -r .id "${tmpfile}")"
+        case "${release_id}" in ""|null) echo "::error::release creation returned no id"; exit 1;; esac
+        echo "RELEASE_ID=${release_id}" >> "${GITHUB_OUTPUT}"
         #echo "UPLOAD_URL=$(jq -r .upload_url "${tmpfile}")" >> "${GITHUB_OUTPUT}"
     outputs:
       RELEASE_ID: ${{ steps.create.outputs.RELEASE_ID }}
