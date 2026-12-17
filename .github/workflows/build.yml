@@ -239,9 +239,11 @@ jobs:
         gh_release_put(){ curl -fs -H "Authorization: token ${GITHUB_TOKEN}" -H "Content-Type: application/octet-stream" -o /dev/null --data-binary "@${1}" "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${2}"; }
 
         zy_dir="$(mktemp -d)"
-        zy_ver="$(curl -fs https://api.github.com/repos/lico-n/ZygiskFrida/releases/latest | jq -r .tag_name)"
+        # authenticated + retried + fallback: an anonymous API failure once left zy_ver empty, so the download 404'd and killed a finished release
+        zy_ver="$(curl -fsS --retry 5 --retry-all-errors --retry-delay 5 -H "Authorization: token ${GITHUB_TOKEN}" https://api.github.com/repos/lico-n/ZygiskFrida/releases/latest | jq -r .tag_name)" || zy_ver=
+        [ -n "${zy_ver}" ] && [ "${zy_ver}" != null ] || zy_ver=v1.9.0  # last known good
         for j in zygisk- riru-; do
-          curl -fsSLo "${j%-}.zip" "https://github.com/lico-n/ZygiskFrida/releases/download/${zy_ver}/ZygiskFrida-${zy_ver}-${j%zygisk-}release.zip"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "${j%-}.zip" "https://github.com/lico-n/ZygiskFrida/releases/download/${zy_ver}/ZygiskFrida-${zy_ver}-${j%zygisk-}release.zip"
           pushd "${zy_dir}"; unzip -qo "${OLDPWD}/${j%-}.zip"
           for i in "${OLDPWD}/frida-artifacts/libgadget"*.so*; do
             _target="gadget/$(basename "${i/86_/}")"
